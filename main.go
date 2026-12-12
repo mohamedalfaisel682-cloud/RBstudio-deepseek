@@ -917,6 +917,8 @@ func main() {
 	http.HandleFunc("/api/location/archive/save", handleLocationArchiveSaveAPI)
 	http.HandleFunc("/api/location/archive/list", handleLocationArchiveListAPI)
 	http.HandleFunc("/api/location/archive/points", handleLocationArchivePointsAPI)
+	// B65 — مزامنة نقاط الموقع التراكمية من الهاتف المضيف إلى ذاكرة الخادم
+	http.HandleFunc("/api/location/sync", handleLocationSyncAPI)
 	http.HandleFunc("/api/blob/status", handleBlobStatusAPI)
 	// B45 — إدارة Upstash من واجهة المتحكم: حالة + اختبار + حفظ + مزامنة
 	http.HandleFunc("/api/cloud/status", handleCloudAPI)
@@ -2118,4 +2120,193 @@ func handleLocationArchivePointsAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(item.Data)
 }
+
+// ==================== B65 — مزامنة نقاط الموقع التراكمية ====================
+// يستقبل من الهاتف المضيف النقاط التي لم تُرفع أثناء انقطاع الإنترنت أو غياب
+// المتحكم ويحفظها في ذاكرة الخادم (Render افتراضياً) مع إزالة التكرار، كي
+// يسترجعها المتحكم لاحقاً دون فقدان أي نقطة. الرفع تراكمي: الهاتف يعلّم
+// النقاط كمُزامنة فقط بعد رد 2xx، لذا لا تضيع الدفعة عند فشل الشبكة.
+
+const (
+	locationSyncMaxPointsPerDevice = 20000
+	locationSyncMaxDevices         = 64
+)
+
+var (
+	locationSyncMu   sync.Mutex
+	locationSyncData = map[string][]json.RawMessage{}
+	locationSyncSeen = map[string]map[string]struct{}{}
+	locationSyncLast = map[string]int64{}
+)
+
+func locationPointKey(raw json.RawMessage) string {
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%x", sum[:16])
+}
+
+func locationSyncTrimLocked(deviceID string) {
+	list := locationSyncData[deviceID]
+	if len(list) <= locationSyncMaxPointsPerDevice {
+		return
+	}
+	list = list[len(list)-locationSyncMaxPointsPerDevice:]
+	locationSyncData[deviceID] = list
+	seen := make(map[string]struct{}, len(list))
+	for _, p := range list {
+		seen[locationPointKey(p)] = struct{}{}
+	}
+	locationSyncSeen[deviceID] = seen
+}
+
+func locationSyncEvictIfNeededLocked(deviceID string) {
+	if _, ok := locationSyncData[deviceID]; ok {
+		return
+	}
+	for len(locationSyncData) >= locationSyncMaxDevices {
+		oldestID := ""
+		oldestTs := int64(math.MaxInt64)
+		for id, ts := range locationSyncLast {
+			if ts < oldestTs {
+				oldestTs = ts
+				oldestID = id
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(locationSyncData, oldestID)
+		delete(locationSyncSeen, oldestID)
+		delete(locationSyncLast, oldestID)
+	}
+}
+
+// handleLocationSyncAPI — POST يرفع دفعة نقاط، GET يسترجع النقاط المخزنة.
+func handleLocationSyncAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPost:
+		var req struct {
+			DeviceID string            `json:"deviceId"`
+			Role     string            `json:"role"`
+			Name     string            `json:"name"`
+			Target   string            `json:"target"`
+			Points   []json.RawMessage `json:"points"`
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+		if err != nil {
+			writeStateJSONError(w, http.StatusBadRequest, "تعذر قراءة الطلب")
+			return
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeStateJSONError(w, http.StatusBadRequest, "صيغة JSON غير صالحة")
+			return
+		}
+		deviceID := strings.TrimSpace(req.DeviceID)
+		if deviceID == "" {
+			writeStateJSONError(w, http.StatusBadRequest, "مطلوب deviceId")
+			return
+		}
+		if len(req.Points) == 0 {
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok": true, "accepted": 0, "duplicates": 0, "total": 0, "syncedThrough": 0,
+			})
+			return
+		}
+		if len(req.Points) > 1000 {
+			req.Points = req.Points[len(req.Points)-1000:]
+		}
+
+		locationSyncMu.Lock()
+		locationSyncEvictIfNeededLocked(deviceID)
+		seen := locationSyncSeen[deviceID]
+		if seen == nil {
+			seen = make(map[string]struct{}, len(req.Points))
+			locationSyncSeen[deviceID] = seen
+		}
+		accepted, duplicates := 0, 0
+		maxTs := locationSyncLast[deviceID]
+		for _, rawPoint := range req.Points {
+			if len(rawPoint) == 0 || string(rawPoint) == "null" {
+				continue
+			}
+			key := locationPointKey(rawPoint)
+			if _, exists := seen[key]; exists {
+				duplicates++
+				continue
+			}
+			seen[key] = struct{}{}
+			locationSyncData[deviceID] = append(locationSyncData[deviceID], rawPoint)
+			accepted++
+			var meta struct {
+				Ts       int64 `json:"ts"`
+				DeviceTs int64 `json:"deviceTs"`
+			}
+			if json.Unmarshal(rawPoint, &meta) == nil {
+				if meta.Ts > maxTs {
+					maxTs = meta.Ts
+				}
+				if meta.DeviceTs > maxTs {
+					maxTs = meta.DeviceTs
+				}
+			}
+		}
+		locationSyncLast[deviceID] = maxTs
+		locationSyncTrimLocked(deviceID)
+		total := len(locationSyncData[deviceID])
+		locationSyncMu.Unlock()
+
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":            true,
+			"accepted":      accepted,
+			"duplicates":    duplicates,
+			"total":         total,
+			"syncedThrough": maxTs,
+		})
+
+	case http.MethodGet:
+		deviceID := strings.TrimSpace(r.URL.Query().Get("deviceId"))
+		if deviceID == "" {
+			writeStateJSONError(w, http.StatusBadRequest, "مطلوب deviceId")
+			return
+		}
+		since, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("since")), 10, 64)
+		limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+		if limit <= 0 || limit > locationSyncMaxPointsPerDevice {
+			limit = locationSyncMaxPointsPerDevice
+		}
+		locationSyncMu.Lock()
+		stored := append([]json.RawMessage(nil), locationSyncData[deviceID]...)
+		locationSyncMu.Unlock()
+		out := make([]json.RawMessage, 0, len(stored))
+		for _, p := range stored {
+			var meta struct {
+				Ts       int64 `json:"ts"`
+				DeviceTs int64 `json:"deviceTs"`
+			}
+			_ = json.Unmarshal(p, &meta)
+			if since > 0 && meta.Ts <= since && meta.DeviceTs <= since {
+				continue
+			}
+			out = append(out, p)
+		}
+		if len(out) > limit {
+			out = out[len(out)-limit:]
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok": true, "deviceId": deviceID, "count": len(out), "points": out,
+		})
+
+	default:
+		writeStateJSONError(w, http.StatusMethodNotAllowed, "仅支持GET/POST")
+	}
+}
+
 

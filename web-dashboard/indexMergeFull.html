@@ -1934,7 +1934,9 @@
             const storedTurnUrl = String(appConfig.turnUrl || '').trim();
             const storedTurnUser = String(appConfig.turnUsername || '').trim();
             const storedTurnCred = String(appConfig.turnCredential || '');
-            const legacyTurn = /turn\.remotebridge\.app/i.test(storedTurnUrl) || storedTurnUser === 'rbstudio_turn';
+            const legacyTurn = /turn\.remotebridge\.app|example\.com/i.test(storedTurnUrl) ||
+                /change-me/i.test(storedTurnUser) || /change-me/i.test(storedTurnCred) ||
+                storedTurnUser === 'rbstudio_turn';
             const turnUnconfigured = !storedTurnUrl && !storedTurnUser && !storedTurnCred;
             if (legacyTurn || turnUnconfigured) {
                 appConfig.turnUrl = DEFAULT_CONFIG.turnUrl;
@@ -7849,6 +7851,7 @@
                 turnUrl: appConfig.turnUrl || '',
                 turnUsername: appConfig.turnUsername || '',
                 turnCredential: appConfig.turnCredential || '',
+                turnDisabled: !String(appConfig.turnUrl || '').trim(),
                 autoStartHost: quickOpts.autoStartHost,
                 restartOnKill: quickOpts.restartOnKill,
                 restartDelayMinutes: quickOpts.restartDelayMinutes
@@ -7936,8 +7939,12 @@
                 if (stunServer) appConfig.stunServer = stunServer;
                 if (connectionProfile) appConfig.connectionProfile = connectionProfile;
                 if (deviceName) appConfig.deviceName = deviceName;
-                // TURN يُتبنّى كاملاً (بما فيه القيم الفارغة = تعطيل) عند وجود الحقل
-                if (snapshot && typeof snapshot.turnUrl === 'string') appConfig.turnUrl = snapshot.turnUrl;
+                // TURN يُتبنّى كاملاً؛ turnDisabled=true تعطيل صريح من المضيف.
+                if (snapshot && snapshot.turnDisabled === true) {
+                    appConfig.turnUrl = '';
+                } else if (snapshot && typeof snapshot.turnUrl === 'string') {
+                    appConfig.turnUrl = snapshot.turnUrl;
+                }
                 if (snapshot && typeof snapshot.turnUsername === 'string') appConfig.turnUsername = snapshot.turnUsername;
                 if (snapshot && typeof snapshot.turnCredential === 'string') appConfig.turnCredential = snapshot.turnCredential;
                 // معلومات إصدار المضيف للعرض في الرأس
@@ -14764,7 +14771,25 @@
                     btn.title = anyActive ? 'إيقاف التسجيل — الشاشة أو الكاميرا أو الصوت' : anyPending ? 'جارٍ بدء التسجيل…' : 'التسجيل — الشاشة أو الكاميرا أو الصوت';
                 }
                 const menu = document.getElementById('rb-rec-menu');
-                if (menu) menu.innerHTML = rbRecMenuItemsHtml();
+                if (menu) {
+                    // B64 — تحديث في المكان: لا نستبدل الأزرار أثناء لمس المستخدم
+                    const items = menu.querySelectorAll('button[data-rb-kind]');
+                    if (!items.length) {
+                        menu.innerHTML = rbRecMenuItemsHtml();
+                    } else {
+                        items.forEach(btn => {
+                            const k = btn.getAttribute('data-rb-kind');
+                            const on = !!recActiveM[k];
+                            const busy = !!recPending[k];
+                            btn.classList.toggle('rb-rec-item-on', on);
+                            btn.title = on ? 'إيقاف تسجيل ' + recKindLabel(k) : 'بدء تسجيل ' + recKindLabel(k);
+                            const title = btn.querySelector('[data-rb-rec-title]');
+                            if (title) title.textContent = `${on ? '⏹️' : '⏺️'} ${recKindLabel(k)}`;
+                            const state = btn.querySelector('[data-rb-rec-state]');
+                            if (state) state.textContent = busy ? '⏳' : on ? 'جارٍ' : 'بدء';
+                        });
+                    }
+                }
             } catch (_) {}
         }
 
@@ -14975,9 +15000,9 @@
             const item = (kind) => {
                 const on = !!recActiveM[kind];
                 const busy = !!recPending[kind];
-                return `<button type="button" onclick="toggleRec('${kind}');rbCloseRecMenu()" class="${on ? 'rb-rec-item-on' : ''}" title="${on ? 'إيقاف تسجيل ' + recKindLabel(kind) : 'بدء تسجيل ' + recKindLabel(kind)}">
-                    <span>${on ? '⏹️' : '⏺️'} ${recKindLabel(kind)}</span>
-                    <span>${busy ? '⏳' : on ? 'جارٍ' : 'بدء'}</span>
+                return `<button type="button" data-rb-kind="${kind}" onclick="toggleRec('${kind}');rbCloseRecMenu()" class="${on ? 'rb-rec-item-on' : ''}" title="${on ? 'إيقاف تسجيل ' + recKindLabel(kind) : 'بدء تسجيل ' + recKindLabel(kind)}">
+                    <span data-rb-rec-title>${on ? '⏹️' : '⏺️'} ${recKindLabel(kind)}</span>
+                    <span data-rb-rec-state>${busy ? '⏳' : on ? 'جارٍ' : 'بدء'}</span>
                 </button>`;
             };
             return `<p class="rb-rec-menu-hint">اختر ما تريد تسجيله — الدائرة تنبض أثناء التسجيل</p>` + item('screen') + item('camera') + item('audio');
@@ -15013,6 +15038,60 @@
         let rbRecHudSeconds = 0;
         let rbRecHudPaused = false;
         let rbRecHudKind = null;
+        let rbRecHudEls = null;
+
+        // B64 — هيكل ثابت يُبنى مرة واحدة، والتحديث الدوري نصي فقط.
+        // السبب: إعادة innerHTML كل ثانية كانت تُزيل الزر أثناء اللمس فيضيع النقر،
+        // وخاصة زر «إيقاف وحفظ» على الهاتف.
+        function rbRecHudBuild(hud, kind) {
+            hud.innerHTML = `
+                <div class="flex items-center justify-between border-b border-slate-800 pb-2 gap-2">
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span id="rb-rec-hud-dot" class="w-3 h-3 rounded-full bg-rose-500 animate-pulse shrink-0"></span>
+                        <span id="rb-rec-hud-title" class="text-xs font-bold text-rose-300 truncate">⏺ تسجـيل ${recKindLabel(kind)}</span>
+                    </div>
+                    <span id="rb-rec-hud-timer" class="text-xs font-mono font-bold text-emerald-400 bg-slate-950 px-2 py-0.5 rounded-lg border border-slate-800 shrink-0">00:00</span>
+                </div>
+                <div class="flex items-center gap-2 pt-1">
+                    <button type="button" id="rb-rec-hud-pause" class="flex-1 py-1.5 px-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-xl text-xs font-bold text-slate-200 transition flex items-center justify-center gap-1">
+                        <span id="rb-rec-hud-pause-label">⏸️ إيقاف مؤقت</span>
+                    </button>
+                    <button type="button" id="rb-rec-hud-stop" class="flex-1 py-1.5 px-2 bg-rose-600 hover:bg-rose-500 border border-rose-500 rounded-xl text-xs font-bold text-white transition flex items-center justify-center gap-1">
+                        <span>⏹️ إيقاف وحفظ</span>
+                    </button>
+                </div>`;
+            const els = {
+                hud,
+                kind,
+                dot: hud.querySelector('#rb-rec-hud-dot'),
+                title: hud.querySelector('#rb-rec-hud-title'),
+                timer: hud.querySelector('#rb-rec-hud-timer'),
+                pauseBtn: hud.querySelector('#rb-rec-hud-pause'),
+                pauseLabel: hud.querySelector('#rb-rec-hud-pause-label'),
+                stopBtn: hud.querySelector('#rb-rec-hud-stop')
+            };
+            if (els.pauseBtn) els.pauseBtn.addEventListener('click', () => togglePauseRecordingHUD());
+            if (els.stopBtn) els.stopBtn.addEventListener('click', () => stopAndSaveRecordingHUD(kind));
+            return els;
+        }
+
+        function rbRecHudTick() {
+            try {
+                const els = rbRecHudEls;
+                if (!els) return;
+                const kind = rbRecHudKind || els.kind;
+                const isLocal = !!rbLocalRec[kind];
+                if (els.title) els.title.textContent = `⏺ تسجـيل ${recKindLabel(kind)}${isLocal ? ' (محلي)' : ''}`;
+                if (els.timer) els.timer.textContent = rbFmtDuration(rbRecHudSeconds * 1000);
+                if (els.dot) {
+                    els.dot.classList.toggle('bg-amber-400', rbRecHudPaused);
+                    els.dot.classList.toggle('bg-rose-500', !rbRecHudPaused);
+                    els.dot.classList.toggle('animate-pulse', !rbRecHudPaused);
+                }
+                if (els.pauseBtn) els.pauseBtn.style.display = isLocal ? '' : 'none';
+                if (els.pauseLabel) els.pauseLabel.textContent = rbRecHudPaused ? '▶️ استئناف' : '⏸️ إيقاف مؤقت';
+            } catch (_) {}
+        }
 
         function showRecordingHUDPanel(kind) {
             try {
@@ -15021,6 +15100,7 @@
                     hud = document.createElement('div');
                     hud.id = 'rb-recording-hud-panel';
                     hud.className = 'fixed top-20 right-4 z-[9960] bg-slate-900/95 border border-rose-500/50 rounded-2xl shadow-2xl p-3.5 backdrop-blur-xl max-w-xs w-full space-y-2.5 transition-all duration-300 transform translate-x-0';
+                    hud.style.touchAction = 'manipulation';
                     document.body.appendChild(hud);
                 }
 
@@ -15028,35 +15108,16 @@
                 rbRecHudSeconds = 0;
                 rbRecHudPaused = false;
                 rbRecHudKind = kind;
-
-                const updateHudUI = () => {
-                    const timeStr = rbFmtDuration(rbRecHudSeconds * 1000);
-                    const isLocal = !!rbLocalRec[kind];
-
-                    hud.innerHTML = `
-                        <div class="flex items-center justify-between border-b border-slate-800 pb-2">
-                            <div class="flex items-center gap-2">
-                                <span class="w-3 h-3 rounded-full ${rbRecHudPaused ? 'bg-amber-400' : 'bg-rose-500 animate-pulse'}"></span>
-                                <span class="text-xs font-bold text-rose-300">⏺ تسجـيل ${recKindLabel(kind)}${isLocal ? ' (محلي)' : ''}</span>
-                            </div>
-                            <span class="text-xs font-mono font-bold text-emerald-400 bg-slate-950 px-2 py-0.5 rounded-lg border border-slate-800">${timeStr}</span>
-                        </div>
-                        <div class="flex items-center gap-2 pt-1">
-                            ${isLocal ? `<button onclick="togglePauseRecordingHUD()" class="flex-1 py-1.5 px-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-xl text-xs font-bold text-slate-200 transition flex items-center justify-center gap-1">
-                                <span>${rbRecHudPaused ? '▶️ استئناف' : '⏸️ إيقاف مؤقت'}</span>
-                            </button>` : ''}
-                            <button onclick="stopAndSaveRecordingHUD('${kind}')" class="flex-1 py-1.5 px-2 bg-rose-600 hover:bg-rose-500 border border-rose-500 rounded-xl text-xs font-bold text-white transition flex items-center justify-center gap-1">
-                                <span>⏹️ إيقاف وحفظ</span>
-                            </button>
-                        </div>`;
-                };
-
-                updateHudUI();
+                // إعادة البناء فقط عند تغيّر النوع أو أول ظهور — لا أثناء العدّ.
+                if (!rbRecHudEls || rbRecHudEls.hud !== hud || rbRecHudEls.kind !== kind) {
+                    rbRecHudEls = rbRecHudBuild(hud, kind);
+                }
+                rbRecHudTick();
 
                 rbRecHudInterval = setInterval(() => {
                     if (!rbRecHudPaused) {
                         rbRecHudSeconds++;
-                        updateHudUI();
+                        rbRecHudTick();
                     }
                 }, 1000);
             } catch (_) {}
@@ -15067,6 +15128,9 @@
             const hud = document.getElementById('rb-recording-hud-panel');
             if (hud) hud.remove();
             rbRecHudKind = null;
+            rbRecHudEls = null;
+            rbRecHudPaused = false;
+            rbRecHudSeconds = 0;
         }
 
         function togglePauseRecordingHUD() {
@@ -15077,10 +15141,12 @@
                 if (rec.state === 'recording') {
                     rec.pause();
                     rbRecHudPaused = true;
+                    rbRecHudTick();
                     showToast('⏸️ تم إيقاف التسجيل مؤقتاً', 'info');
                 } else if (rec.state === 'paused') {
                     rec.resume();
                     rbRecHudPaused = false;
+                    rbRecHudTick();
                     showToast('▶️ تم استئناف التسجيل', 'info');
                 }
             } catch (_) {}
